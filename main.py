@@ -14,8 +14,10 @@ from groq import AsyncGroq
 
 # ---------------------------------------------------------------- config
 GROQ_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
-# Gemini API (API key) model ID for 2.5 Flash Native Audio:
-GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
+# Live model. gemini-2.5-flash-native-audio-preview-12-2025 was shut down on Nov 17, 2026
+# (Google's recommended replacement is gemini-3.8-live). Override with the env var if
+# you want to try a newer one, e.g. gemini-4-live.
+GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 VOICE_NAME = os.environ.get("GEMINI_VOICE", "Puck")
 # Shared secret. Set ROBOT_TOKEN in Render env vars; leave empty to disable auth.
 ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "")
@@ -32,7 +34,10 @@ SYSTEM_PROMPT = (
     "exactly as written, and add nothing."
 )
 
-gemini_client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+gemini_client = genai.Client(
+    api_key=os.environ.get("GEMINI_API_KEY"),
+    http_options={"api_version": "v1beta"},
+)
 groq_client = AsyncGroq(api_key=os.environ.get("GROQ_API_KEY"))
 
 # Gemini output audio: 24 kHz, 16-bit mono PCM = 48000 bytes/sec
@@ -491,6 +496,7 @@ async def speak_once(text: str):
             await pump_responses(session, one_shot=True)
     except Exception as e:
         print(f"Audio streaming error: {e}")
+        await broadcast_json({"type": "notice", "text": f"Voice error: {e}"})
 
 
 # ---------------------------------------------------------------- vision
