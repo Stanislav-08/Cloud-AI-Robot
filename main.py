@@ -9,8 +9,8 @@ from groq import Groq
 
 app = FastAPI()
 
-gemini_client = genai.Client(api_key=os.environ.get("AQ.Ab8RN6LdIwE4D7qv7LmH1YxGpa121ijr6HuzfPVHQJgXwMaM6A"))
-groq_client = Groq(api_key=os.environ.get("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"))
+gemini_client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+groq_client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
 
 robot_ws: WebSocket | None = None
 web_clients: set[WebSocket] = set()
