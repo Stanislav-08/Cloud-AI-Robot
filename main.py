@@ -199,7 +199,13 @@ async def robot_endpoint(ws: WebSocket):
 
     try:
         while True:
-            msg = await ws.receive()
+            try:
+                msg = await ws.receive()
+            except WebSocketDisconnect:
+                break
+            except Exception:
+                break
+
             if "bytes" in msg:
                 latest_frame = msg["bytes"]
                 for client in list(web_clients):
@@ -207,8 +213,6 @@ async def robot_endpoint(ws: WebSocket):
                         await client.send_bytes(latest_frame)
                     except Exception:
                         web_clients.discard(client)
-    except WebSocketDisconnect:
-        pass
     finally:
         robot_ws = None
         await broadcast_json({"type": "robot_status", "online": False})
