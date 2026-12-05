@@ -115,7 +115,6 @@ async def describe_and_speak(jpeg_bytes: bytes) -> str:
     )
     description = resp.choices[0].message.content.strip()
 
-    # Synthesize 24kHz PCM speech via Gemini Live and stream bytes to ESP32 speaker
     if robot_ws:
         config = types.LiveConnectConfig(
             response_modalities=[types.LiveModality.AUDIO],
@@ -125,16 +124,19 @@ async def describe_and_speak(jpeg_bytes: bytes) -> str:
                 )
             )
         )
-        async with gemini_client.aio.live.connect(model="gemini-3.8-live", config=config) as session:
-            await session.send(input=f"Read this aloud naturally without adding anything else: {description}", end_of_turn=True)
-            async for response in session.receive():
-                server_content = response.server_content
-                if server_content and server_content.model_turn:
-                    for part in server_content.model_turn.parts:
-                        if part.inline_data and part.inline_data.data:
-                            await robot_ws.send_bytes(part.inline_data.data)
-                if server_content and server_content.turn_complete:
-                    break
+        try:
+            async with gemini_client.aio.live.connect(model="gemini-3.8-live", config=config) as session:
+                await session.send(input=f"Read this aloud naturally without adding anything else: {description}", end_of_turn=True)
+                async for response in session.receive():
+                    server_content = response.server_content
+                    if server_content and server_content.model_turn:
+                        for part in server_content.model_turn.parts:
+                            if part.inline_data and part.inline_data.data:
+                                await robot_ws.send_bytes(part.inline_data.data)
+                    if server_content and server_content.turn_complete:
+                        break
+        except Exception as e:
+            print(f"Audio streaming error: {e}")
 
     return description
 
@@ -154,9 +156,17 @@ async def index():
 async def web_endpoint(ws: WebSocket):
     await ws.accept()
     web_clients.add(ws)
-    await ws.send_text(json.dumps({"type": "robot_status", "online": robot_ws is not None}))
+    try:
+        await ws.send_text(json.dumps({"type": "robot_status", "online": robot_ws is not None}))
+    except Exception:
+        web_clients.discard(ws)
+        return
+
     if robot_ws and len(web_clients) == 1:
-        await robot_ws.send_text(json.dumps({"type": "stream", "enabled": True}))
+        try:
+            await robot_ws.send_text(json.dumps({"type": "stream", "enabled": True}))
+        except Exception:
+            pass
 
     try:
         while True:
@@ -166,9 +176,14 @@ async def web_endpoint(ws: WebSocket):
                 text = await describe_and_speak(latest_frame)
                 await broadcast_json({"type": "vision_text", "text": text})
     except WebSocketDisconnect:
+        pass
+    finally:
         web_clients.discard(ws)
         if robot_ws and len(web_clients) == 0:
-            await robot_ws.send_text(json.dumps({"type": "stream", "enabled": False}))
+            try:
+                await robot_ws.send_text(json.dumps({"type": "stream", "enabled": False}))
+            except Exception:
+                pass
 
 @app.websocket("/ws/robot")
 async def robot_endpoint(ws: WebSocket):
@@ -177,7 +192,10 @@ async def robot_endpoint(ws: WebSocket):
     robot_ws = ws
     await broadcast_json({"type": "robot_status", "online": True})
     if len(web_clients) > 0:
-        await robot_ws.send_text(json.dumps({"type": "stream", "enabled": True}))
+        try:
+            await robot_ws.send_text(json.dumps({"type": "stream", "enabled": True}))
+        except Exception:
+            pass
 
     try:
         while True:
