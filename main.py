@@ -190,5 +190,7 @@ async def robot_endpoint(ws: WebSocket):
                     except Exception:
                         web_clients.discard(client)
     except WebSocketDisconnect:
+        pass
+    finally:
         robot_ws = None
         await broadcast_json({"type": "robot_status", "online": False})
