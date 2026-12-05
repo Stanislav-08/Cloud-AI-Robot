@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
@@ -11,27 +12,48 @@ from google import genai
 from google.genai import types
 from groq import AsyncGroq
 
-app = FastAPI()
-
 # ---------------------------------------------------------------- config
 GROQ_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
-GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
+# Gemini API (API key) model ID for 2.5 Flash Native Audio:
+GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
+VOICE_NAME = os.environ.get("GEMINI_VOICE", "Puck")
 # Shared secret. Set ROBOT_TOKEN in Render env vars; leave empty to disable auth.
 ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "")
+# Half duplex = ignore the microphone while the robot is speaking.
+# Prevents the phone mic from hearing the robot speaker and answering itself.
+HALF_DUPLEX = os.environ.get("HALF_DUPLEX", "1") == "1"
+
+SYSTEM_PROMPT = (
+    "You are a friendly little robot with a camera and a small speaker, and no screen. "
+    "You are talking out loud, so keep answers short and natural: one to three sentences "
+    "unless the user asks for more. Never use lists, markdown or emojis. "
+    "Reply in the same language the user speaks. "
+    "If a message starts with [READ ALOUD], read the text after it aloud naturally, "
+    "exactly as written, and add nothing."
+)
 
 gemini_client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 groq_client = AsyncGroq(api_key=os.environ.get("GROQ_API_KEY"))
 
-# Audio from Gemini Live: 24 kHz, 16-bit mono PCM = 48000 bytes/sec
+# Gemini output audio: 24 kHz, 16-bit mono PCM = 48000 bytes/sec
 BYTES_PER_SEC = 24000 * 2
-AUDIO_CHUNK = 2048  # must be an even number of bytes
+AUDIO_CHUNK = 2048       # bytes, must be even
+LEAD_SECONDS = 0.3       # how far ahead of real time we let the robot buffer run
 
 # ---------------------------------------------------------------- state
 robot_ws: WebSocket | None = None
 web_clients: set[WebSocket] = set()
 latest_frame: bytes | None = None
+
 capture_lock = asyncio.Lock()
 background_tasks: set[asyncio.Task] = set()
+
+audio_queue: asyncio.Queue = asyncio.Queue()   # (generation, pcm_chunk) -> robot speaker
+audio_gen = 0                                   # bumped on flush/interrupt to drop stale audio
+play_clock = 0.0                                # loop time when robot finishes playing what we sent
+
+conv_task: asyncio.Task | None = None
+live_in: asyncio.Queue | None = None            # ("audio"|"text", payload) -> Gemini session
 
 HTML_PAGE = """
 <!DOCTYPE html>
@@ -39,7 +61,7 @@ HTML_PAGE = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Robot Vision Preview</title>
+  <title>Robot Vision &amp; Voice</title>
   <style>
     body { background: #06141B; color: #E2E8F0; font-family: system-ui, sans-serif; display: flex; justify-content: center; padding: 24px; margin: 0; }
     .card { background: #11212D; border-radius: 20px; padding: 24px; width: 100%; max-width: 460px; text-align: center; box-shadow: 0 12px 32px rgba(0,0,0,0.45); }
@@ -47,14 +69,20 @@ HTML_PAGE = """
     .viewport { width: 100%; aspect-ratio: 4 / 3; background: #06141B; border-radius: 14px; overflow: hidden; display: flex; align-items: center; justify-content: center; border: 2px solid #253745; }
     img { width: 100%; height: 100%; object-fit: cover; display: none; }
     .placeholder { color: #64748B; font-size: 14px; }
-    button { margin-top: 18px; width: 100%; padding: 14px; background: #00D1C1; color: #06141B; border: none; border-radius: 14px; font-size: 16px; font-weight: 700; cursor: pointer; }
+    button { margin-top: 14px; width: 100%; padding: 14px; background: #00D1C1; color: #06141B; border: none; border-radius: 14px; font-size: 16px; font-weight: 700; cursor: pointer; }
+    button.secondary { background: #253745; color: #E2E8F0; }
+    button.live { background: #F43F5E; color: #fff; }
     button:disabled { background: #253745; color: #64748B; cursor: not-allowed; }
     .result { margin-top: 16px; padding: 14px; background: #06141B; border-radius: 12px; font-size: 14px; line-height: 1.5; color: #CBD5E1; min-height: 44px; text-align: left; }
+    .log { margin-top: 14px; max-height: 220px; overflow-y: auto; text-align: left; }
+    .bubble { padding: 8px 12px; border-radius: 12px; margin: 6px 0; font-size: 14px; line-height: 1.4; max-width: 88%; }
+    .bubble.user { background: #253745; margin-left: auto; }
+    .bubble.model { background: #06141B; border: 1px solid #253745; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h2 style="margin: 0 0 6px 0;">ESP32-S3 Camera View</h2>
+    <h2 style="margin: 0 0 6px 0;">ESP32-S3 Robot</h2>
     <div class="status" id="status">Connecting to server...</div>
 
     <div class="viewport">
@@ -62,8 +90,11 @@ HTML_PAGE = """
       <img id="stream" alt="Live Camera Stream" />
     </div>
 
-    <button id="captureBtn" onclick="captureFrame()" disabled>Capture Frame &amp; Speak</button>
-    <div class="result" id="result">AI vision description will appear here and play on the robot speaker.</div>
+    <button id="convBtn" onclick="toggleConversation()" disabled>Start conversation</button>
+    <button id="captureBtn" class="secondary" onclick="captureFrame()" disabled>Look &amp; describe</button>
+
+    <div class="log" id="log"></div>
+    <div class="result" id="result">Start a conversation to talk with the robot (your phone or PC mic is used, the robot speaker answers).</div>
   </div>
 
   <script>
@@ -76,20 +107,119 @@ HTML_PAGE = """
     const imgEl = document.getElementById('stream');
     const placeholderEl = document.getElementById('placeholder');
     const captureBtn = document.getElementById('captureBtn');
+    const convBtn = document.getElementById('convBtn');
     const resultEl = document.getElementById('result');
+    const logEl = document.getElementById('log');
 
     let lastUrl = null;
     let robotOnline = false;
     let hasFrame = false;
     let busy = false;
     let connected = false;
+    let convActive = false;
+    let wantConv = false;
+    let micStream = null, audioCtx = null, micNode = null;
 
-    function updateButton() {
+    // ---- UI state
+    function updateButtons() {
       captureBtn.disabled = !(connected && robotOnline && hasFrame && !busy);
+      convBtn.disabled = !connected;
+      convBtn.className = (convActive || wantConv) ? 'live' : '';
+      convBtn.textContent = convActive ? 'Stop conversation' : (wantConv ? 'Starting...' : 'Start conversation');
     }
 
-    ws.onopen = () => { connected = true; statusEl.textContent = 'Connected to Cloud Relay'; updateButton(); };
-    ws.onclose = () => { connected = false; statusEl.textContent = 'Disconnected from server'; updateButton(); };
+    // ---- transcript bubbles
+    let lastRole = null, lastEl = null, turnOpen = false;
+    function addTranscript(role, text) {
+      if (!lastEl || lastRole !== role || !turnOpen) {
+        lastEl = document.createElement('div');
+        lastEl.className = 'bubble ' + role;
+        logEl.appendChild(lastEl);
+        lastRole = role;
+        turnOpen = true;
+      }
+      lastEl.textContent += text;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    // ---- microphone -> 16 kHz PCM16 chunks (100 ms)
+    const workletCode = `
+      class Pcm16k extends AudioWorkletProcessor {
+        constructor() { super(); this.ratio = sampleRate / 16000; this.acc = 0; this.sum = 0; this.n = 0; this.buf = []; }
+        process(inputs) {
+          const ch = inputs[0] && inputs[0][0];
+          if (!ch) return true;
+          for (let i = 0; i < ch.length; i++) {
+            this.sum += ch[i]; this.n++; this.acc += 1;
+            if (this.acc >= this.ratio) {
+              this.acc -= this.ratio;
+              this.buf.push(this.sum / this.n);
+              this.sum = 0; this.n = 0;
+            }
+          }
+          if (this.buf.length >= 1600) {
+            const out = new Int16Array(this.buf.length);
+            for (let i = 0; i < this.buf.length; i++) {
+              const s = Math.max(-1, Math.min(1, this.buf[i]));
+              out[i] = s * 32767;
+            }
+            this.port.postMessage(out.buffer, [out.buffer]);
+            this.buf = [];
+          }
+          return true;
+        }
+      }
+      registerProcessor('pcm16k', Pcm16k);
+    `;
+
+    async function startMic() {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const url = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+      await audioCtx.audioWorklet.addModule(url);
+      const src = audioCtx.createMediaStreamSource(micStream);
+      micNode = new AudioWorkletNode(audioCtx, 'pcm16k');
+      micNode.port.onmessage = (e) => {
+        if (convActive && ws.readyState === WebSocket.OPEN) ws.send(e.data);
+      };
+      const mute = audioCtx.createGain();
+      mute.gain.value = 0;
+      src.connect(micNode);
+      micNode.connect(mute);
+      mute.connect(audioCtx.destination);
+    }
+
+    function stopMic() {
+      try { if (micNode) micNode.disconnect(); } catch (e) {}
+      try { if (audioCtx) audioCtx.close(); } catch (e) {}
+      if (micStream) micStream.getTracks().forEach(t => t.stop());
+      micNode = null; audioCtx = null; micStream = null;
+    }
+
+    async function toggleConversation() {
+      if (convActive || wantConv) {
+        wantConv = false;
+        stopMic();
+        ws.send(JSON.stringify({ type: 'conversation', action: 'stop' }));
+        updateButtons();
+        return;
+      }
+      try {
+        await startMic();
+      } catch (e) {
+        resultEl.textContent = 'Microphone unavailable: ' + e.message;
+        return;
+      }
+      wantConv = true;
+      updateButtons();
+      ws.send(JSON.stringify({ type: 'conversation', action: 'start' }));
+    }
+
+    // ---- websocket
+    ws.onopen = () => { connected = true; statusEl.textContent = 'Connected to Cloud Relay'; updateButtons(); };
+    ws.onclose = () => { connected = false; convActive = false; wantConv = false; stopMic(); statusEl.textContent = 'Disconnected from server'; updateButtons(); };
 
     ws.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
@@ -100,7 +230,7 @@ HTML_PAGE = """
         imgEl.style.display = 'block';
         placeholderEl.style.display = 'none';
         hasFrame = true;
-        updateButton();
+        updateButtons();
         return;
       }
       const data = JSON.parse(event.data);
@@ -112,20 +242,36 @@ HTML_PAGE = """
           placeholderEl.style.display = 'block';
         }
         statusEl.textContent = robotOnline ? 'Robot Online \\u2014 Live Stream Active' : 'Waiting for ESP32-S3...';
-        updateButton();
+        updateButtons();
       } else if (data.type === 'vision_text') {
+        resultEl.textContent = data.text;
+      } else if (data.type === 'notice') {
         resultEl.textContent = data.text;
       } else if (data.type === 'capture_done') {
         busy = false;
-        updateButton();
+        updateButtons();
+      } else if (data.type === 'conversation_state') {
+        convActive = data.active;
+        if (data.active) {
+          wantConv = false;
+          resultEl.textContent = 'Listening... just talk. The robot answers on its speaker.';
+        } else {
+          wantConv = false;
+          stopMic();
+        }
+        updateButtons();
+      } else if (data.type === 'transcript') {
+        addTranscript(data.role, data.text);
+      } else if (data.type === 'turn_end') {
+        turnOpen = false;
       }
     };
 
     function captureFrame() {
       if (ws.readyState === WebSocket.OPEN && !busy) {
         busy = true;
-        updateButton();
-        resultEl.textContent = 'Analyzing frame and generating voice...';
+        updateButtons();
+        resultEl.textContent = 'Analyzing frame...';
         ws.send(JSON.stringify({ type: 'capture_frame' }));
       }
     }
@@ -152,6 +298,202 @@ async def broadcast_json(payload: dict):
             web_clients.discard(client)
 
 
+def spawn(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+    return task
+
+
+# ---------------------------------------------------------------- audio out (paced to the robot speaker)
+def enqueue_audio(chunk: bytes):
+    audio_queue.put_nowait((audio_gen, chunk))
+
+
+async def audio_player():
+    """Send PCM chunks to the robot at real-time speed (plus a small lead)."""
+    global play_clock
+    loop = asyncio.get_running_loop()
+    while True:
+        gen, chunk = await audio_queue.get()
+        if gen != audio_gen:
+            continue
+        now = loop.time()
+        if play_clock < now:
+            play_clock = now
+        wait = play_clock - now - LEAD_SECONDS
+        if wait > 0:
+            await asyncio.sleep(wait)
+            if gen != audio_gen:
+                continue
+        ws = robot_ws
+        if ws is None:
+            continue
+        try:
+            await ws.send_bytes(chunk)
+        except Exception:
+            continue
+        play_clock += len(chunk) / BYTES_PER_SEC
+
+
+async def flush_audio():
+    """Drop everything queued and tell the robot to silence its buffer (used on interrupt/stop)."""
+    global audio_gen, play_clock
+    audio_gen += 1
+    while not audio_queue.empty():
+        try:
+            audio_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+    play_clock = asyncio.get_running_loop().time()
+    ws = robot_ws
+    if ws is not None:
+        try:
+            await ws.send_text(json.dumps({"type": "flush"}))
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- Gemini Live
+def build_live_config() -> types.LiveConnectConfig:
+    return types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE_NAME)
+            )
+        ),
+        system_instruction=types.Content(parts=[types.Part(text=SYSTEM_PROMPT)]),
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        context_window_compression=types.ContextWindowCompressionConfig(
+            sliding_window=types.SlidingWindow()
+        ),
+    )
+
+
+async def send_text(session, text: str):
+    try:
+        await session.send_realtime_input(text=text)
+    except Exception:
+        await session.send_client_content(
+            turns=types.Content(role="user", parts=[types.Part(text=text)]),
+            turn_complete=True,
+        )
+
+
+async def pump_responses(session, one_shot: bool):
+    """Read Gemini's replies; push audio to the paced queue, transcripts to the web page."""
+    carry = bytearray()
+    while True:
+        got_message = False
+        async for response in session.receive():
+            got_message = True
+            sc = response.server_content
+            if not sc:
+                continue
+
+            if sc.interrupted:  # user barged in
+                carry.clear()
+                await flush_audio()
+
+            if sc.model_turn:
+                for part in sc.model_turn.parts or []:
+                    data = part.inline_data.data if part.inline_data else None
+                    if data:
+                        carry.extend(data)
+                        while len(carry) >= AUDIO_CHUNK:
+                            enqueue_audio(bytes(carry[:AUDIO_CHUNK]))
+                            del carry[:AUDIO_CHUNK]
+
+            if not one_shot:
+                if sc.input_transcription and sc.input_transcription.text:
+                    await broadcast_json({"type": "transcript", "role": "user", "text": sc.input_transcription.text})
+                if sc.output_transcription and sc.output_transcription.text:
+                    await broadcast_json({"type": "transcript", "role": "model", "text": sc.output_transcription.text})
+
+            if sc.turn_complete:
+                tail = len(carry) - (len(carry) % 2)
+                if tail:
+                    enqueue_audio(bytes(carry[:tail]))
+                carry.clear()
+                if one_shot:
+                    return
+                await broadcast_json({"type": "turn_end"})
+
+        if not got_message:
+            raise RuntimeError("Gemini Live session closed")
+
+
+async def live_sender(session, q: asyncio.Queue):
+    while True:
+        kind, payload = await q.get()
+        if kind == "audio":
+            await session.send_realtime_input(
+                audio=types.Blob(data=payload, mime_type="audio/pcm;rate=16000")
+            )
+        else:
+            await send_text(session, payload)
+
+
+async def conversation_main():
+    global live_in
+    live_in = asyncio.Queue(maxsize=200)
+    await broadcast_json({"type": "conversation_state", "active": True})
+    try:
+        async with gemini_client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=build_live_config()) as session:
+            sender = asyncio.create_task(live_sender(session, live_in))
+            receiver = asyncio.create_task(pump_responses(session, one_shot=False))
+            done, pending = await asyncio.wait({sender, receiver}, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            for t in done:
+                t.result()  # re-raise any error
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print(f"Conversation error: {e}")
+        await broadcast_json({"type": "notice", "text": f"Conversation ended: {e}"})
+    finally:
+        live_in = None
+        await flush_audio()
+        await broadcast_json({"type": "conversation_state", "active": False})
+
+
+def start_conversation():
+    global conv_task
+    if conv_task and not conv_task.done():
+        return
+    conv_task = asyncio.create_task(conversation_main())
+
+
+def stop_conversation():
+    if conv_task and not conv_task.done():
+        conv_task.cancel()
+
+
+def handle_mic(chunk: bytes):
+    if live_in is None or not chunk:
+        return
+    if HALF_DUPLEX and asyncio.get_running_loop().time() < play_clock + 0.5:
+        return  # robot is speaking, don't let the mic hear it
+    try:
+        live_in.put_nowait(("audio", chunk))
+    except asyncio.QueueFull:
+        pass
+
+
+async def speak_once(text: str):
+    """One-shot speech when no conversation is running."""
+    try:
+        async with gemini_client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=build_live_config()) as session:
+            await send_text(session, f"[READ ALOUD] {text}")
+            await pump_responses(session, one_shot=True)
+    except Exception as e:
+        print(f"Audio streaming error: {e}")
+
+
+# ---------------------------------------------------------------- vision
 async def describe_image(jpeg_bytes: bytes) -> str:
     b64 = base64.b64encode(jpeg_bytes).decode("utf-8")
     resp = await groq_client.chat.completions.create(
@@ -166,72 +508,16 @@ async def describe_image(jpeg_bytes: bytes) -> str:
         max_completion_tokens=400,  # headroom in case the model emits reasoning first
     )
     text = resp.choices[0].message.content or ""
-    # Strip any <think>...</think> block from reasoning models
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     return text or "I could not describe the image."
-
-
-async def speak(text: str):
-    """Generate speech with Gemini Live and stream it, paced, to the robot."""
-    ws = robot_ws
-    if ws is None:
-        return
-
-    config = types.LiveConnectConfig(
-        response_modalities=["AUDIO"],
-        speech_config=types.SpeechConfig(
-            voice_config=types.VoiceConfig(
-                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Puck")
-            )
-        ),
-        system_instruction=types.Content(
-            parts=[types.Part(text="You are a voice. Read the user's text aloud naturally, exactly as written, and add nothing.")]
-        ),
-    )
-    prompt = f"Read this aloud: {text}"
-
-    try:
-        async with gemini_client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=config) as session:
-            try:
-                await session.send_client_content(
-                    turns=types.Content(role="user", parts=[types.Part(text=prompt)]),
-                    turn_complete=True,
-                )
-            except Exception:
-                # Some native-audio models only accept text as realtime input
-                await session.send_realtime_input(text=prompt)
-
-            pending = bytearray()
-            async for response in session.receive():
-                sc = response.server_content
-                if sc and sc.model_turn:
-                    for part in sc.model_turn.parts:
-                        if part.inline_data and part.inline_data.data:
-                            pending.extend(part.inline_data.data)
-                            while len(pending) >= AUDIO_CHUNK:
-                                chunk = bytes(pending[:AUDIO_CHUNK])
-                                del pending[:AUDIO_CHUNK]
-                                if robot_ws is not ws:  # robot reconnected/disconnected
-                                    return
-                                await ws.send_bytes(chunk)
-                                # pace slightly faster than real time so the ESP buffer never starves
-                                await asyncio.sleep(AUDIO_CHUNK / BYTES_PER_SEC * 0.9)
-                if sc and sc.turn_complete:
-                    break
-
-            tail = len(pending) - (len(pending) % 2)
-            if tail and robot_ws is ws:
-                await ws.send_bytes(bytes(pending[:tail]))
-    except Exception as e:
-        print(f"Audio streaming error: {e}")
 
 
 async def handle_capture():
     if capture_lock.locked():
         return
     async with capture_lock:
-        frame = latest_frame
         try:
+            frame = latest_frame
             if not frame:
                 await broadcast_json({"type": "vision_text", "text": "No camera frame available yet."})
                 return
@@ -241,20 +527,30 @@ async def handle_capture():
                 print(f"Vision error: {e}")
                 await broadcast_json({"type": "vision_text", "text": f"Vision error: {e}"})
                 return
-            # Show the text immediately, then speak
             await broadcast_json({"type": "vision_text", "text": text})
-            await speak(text)
+            if live_in is not None:  # conversation running: speak through the same session
+                try:
+                    live_in.put_nowait(("text", f"[READ ALOUD] {text}"))
+                except asyncio.QueueFull:
+                    pass
+            else:
+                await speak_once(text)
         finally:
             await broadcast_json({"type": "capture_done"})
 
 
-def spawn(coro):
-    task = asyncio.create_task(coro)
-    background_tasks.add(task)
-    task.add_done_callback(background_tasks.discard)
+# ---------------------------------------------------------------- app
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    player = asyncio.create_task(audio_player())
+    yield
+    player.cancel()
+    stop_conversation()
 
 
-# ---------------------------------------------------------------- routes
+app = FastAPI(lifespan=lifespan)
+
+
 @app.get("/")
 async def index():
     return HTMLResponse(HTML_PAGE)
@@ -269,6 +565,10 @@ async def web_endpoint(ws: WebSocket):
     web_clients.add(ws)
     try:
         await ws.send_text(json.dumps({"type": "robot_status", "online": robot_ws is not None}))
+        await ws.send_text(json.dumps({
+            "type": "conversation_state",
+            "active": bool(conv_task and not conv_task.done()),
+        }))
     except Exception:
         web_clients.discard(ws)
         return
@@ -281,24 +581,40 @@ async def web_endpoint(ws: WebSocket):
 
     try:
         while True:
-            raw = await ws.receive_text()
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+            if msg.get("bytes") is not None:
+                handle_mic(msg["bytes"])
+                continue
+            raw = msg.get("text")
+            if not raw:
+                continue
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError:
                 continue
-            if data.get("type") == "capture_frame":
+            kind = data.get("type")
+            if kind == "capture_frame":
                 spawn(handle_capture())  # don't block this socket's receive loop
+            elif kind == "conversation":
+                if data.get("action") == "start":
+                    start_conversation()
+                elif data.get("action") == "stop":
+                    stop_conversation()
     except WebSocketDisconnect:
         pass
     except Exception as e:
         print(f"Web socket error: {e}")
     finally:
         web_clients.discard(ws)
-        if robot_ws and len(web_clients) == 0:
-            try:
-                await robot_ws.send_text(json.dumps({"type": "stream", "enabled": False}))
-            except Exception:
-                pass
+        if len(web_clients) == 0:
+            stop_conversation()  # nobody is listening any more
+            if robot_ws:
+                try:
+                    await robot_ws.send_text(json.dumps({"type": "stream", "enabled": False}))
+                except Exception:
+                    pass
 
 
 @app.websocket("/ws/robot")
@@ -332,8 +648,8 @@ async def robot_endpoint(ws: WebSocket):
     except Exception as e:
         print(f"Robot socket error: {e}")
     finally:
-        # Only clean up if we're still the active robot connection.
-        # (A fast reconnect may already have replaced us.)
+        # Only clean up if we're still the active robot connection
+        # (a fast reconnect may already have replaced us).
         if robot_ws is ws:
             robot_ws = None
             latest_frame = None
