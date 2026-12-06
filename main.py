@@ -34,9 +34,10 @@ HALF_DUPLEX = os.environ.get("HALF_DUPLEX", "1") == "1"
 SYSTEM_PROMPT = (
     "You are Jarvis, a witty, helpful miniature AI assistant living inside a small desk robot "
     "with a camera. You are bilingual: you understand and speak both English and Bulgarian (български). "
-    "ALWAYS reply in English. "
+    "ALWAYS reply in the language the user just spoke: Bulgarian if they speak Bulgarian, English if they speak English. "
     "If the user asks you to switch language, do so and keep it until they ask again. "
     "Speak calmly and slightly formal, like a polished butler. In English call the user sir; "
+    "in Bulgarian address them politely as господине. "
     "The user speaks with an accent, so if a word is unclear guess the most likely word from the context; "
     "only if you truly cannot tell, politely ask them to repeat. "
     "Your name is Jarvis; in Bulgarian it is written Джарвис and it may sound like Charvis, Yarvis, Harvis or Travis. "
@@ -54,8 +55,8 @@ groq_client = AsyncGroq(api_key=os.environ.get("GROQ_API_KEY"))
 # Gemini output audio: 24 kHz, 16-bit mono PCM = 48000 bytes/sec
 BYTES_PER_SEC = 24000 * 2
 AUDIO_CHUNK = 2048       # bytes, must be even
-LEAD_SECONDS = 0.5       # how far ahead of real time we let the robot buffer run
-PREBUFFER_SECONDS = 0.6  # collect this much audio before a reply starts (smooths network jitter)
+LEAD_SECONDS = 3.0       # the robot buffers ~4 s itself, so we may run this far ahead of real time
+PREBUFFER_SECONDS = 0.0  # the robot does its own jitter buffering now
 PREBUFFER_MAX_WAIT = 1.0
 CHUNK_SECONDS = AUDIO_CHUNK / BYTES_PER_SEC
 
@@ -494,6 +495,7 @@ async def pump_responses(session, one_shot: bool):
     pending_out = ""
     decided = one_shot
     play = True
+    a_bytes, a_first, a_last, a_maxgap = 0, 0.0, 0.0, 0.0   # delivery stats for the log
     while True:
         got_message = False
         async for response in session.receive():
@@ -516,6 +518,13 @@ async def pump_responses(session, one_shot: bool):
                     data = part.inline_data.data if part.inline_data else None
                     if not data:
                         continue
+                    now_t = time.monotonic()
+                    if a_bytes == 0:
+                        a_first = now_t
+                    elif now_t - a_last > a_maxgap:
+                        a_maxgap = now_t - a_last
+                    a_last = now_t
+                    a_bytes += len(data)
                     if not decided:  # first audio of a reply: was Jarvis addressed?
                         decided = True
                         play = decide_play(turn_in)
@@ -545,6 +554,10 @@ async def pump_responses(session, one_shot: bool):
                         enqueue_audio(bytes(carry[:tail]))
                 carry.clear()
                 reply_complete = True
+                if a_bytes:
+                    print(f"[audio] Gemini sent {a_bytes / BYTES_PER_SEC:.1f}s of speech over {a_last - a_first:.1f}s, "
+                          f"longest pause between its chunks {a_maxgap * 1000:.0f} ms")
+                    a_bytes, a_maxgap = 0, 0.0
                 if one_shot:
                     return
                 if decided and play:

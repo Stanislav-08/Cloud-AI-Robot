@@ -21,12 +21,12 @@ const char* websocket_path = "/ws/robot?token=31ecb3754d41ae11a25aaefd3a355e87";
 // --- HARDWARE TEST ---
 // 1 = play a 2-second 440 Hz tone right after boot (no Wi-Fi/cloud involved).
 // Clean tone = amp, speaker and wiring are fine. Set back to 0 when done.
-#define TEST_TONE_ON_BOOT 1
+#define TEST_TONE_ON_BOOT 0   // test passed, leave off (set 1 to re-test the speaker)
 
-// --- SPEAKER VOLUME ---
-// Software gain applied to the voice. 1.0 = unchanged. If the speaker is too quiet
-// try 1.5 - 2.5; if it crackles/distorts on loud words, lower it.
-const float VOLUME = 1.0f;
+// --- SPEAKER (settings from the working Jarvis robot, same speaker) ---
+// The voice from Gemini is full-scale; a small speaker at full volume distorts and sounds garbled.
+const float VOLUME = 0.35f;   // 35 %, same as SPEAKER_VOLUME 35 on the old robot
+#define SPEAKER_HPF 1         // 1 = cut deep bass below ~240 Hz (less rattle on small speakers)
 
 WebSocketsClient webSocket;
 bool streamEnabled = false;
@@ -133,27 +133,150 @@ void setupI2SAMP() {
   i2s_zero_dma_buffer(I2S_NUM_1);
 }
 
-// Apply software volume and write 16-bit mono PCM to the amp.
-void playPcm(const uint8_t *data, size_t len) {
-  static int16_t buf[512];
-  size_t samples = len / 2;  // whole 16-bit samples only
-  size_t done = 0;
-  while (done < samples) {
-    size_t n = samples - done;
-    if (n > 512) n = 512;
-    memcpy(buf, data + done * 2, n * 2);  // memcpy: payload may be unaligned
-    if (VOLUME != 1.0f) {
-      for (size_t i = 0; i < n; i++) {
-        int32_t v = (int32_t)(buf[i] * VOLUME);
-        if (v > 32767) v = 32767;
-        if (v < -32768) v = -32768;
-        buf[i] = (int16_t)v;
+// ---------------------------------------------------------------------------
+// AUDIO PLAYBACK:  network -> ring buffer (PSRAM) -> playback task -> I2S
+// The network can stall for a moment without the speaker noticing, and a reply
+// only starts playing once a small cushion has been buffered.
+// ---------------------------------------------------------------------------
+#define AUDIO_RING_BYTES (192 * 1024)   // ~4 s of 24 kHz 16-bit mono
+#define PREBUFFER_BYTES  19200          // 0.4 s cushion before a reply starts / after an underrun
+
+unsigned long lastAudioMs = 0;          // when voice audio last arrived (camera pauses while talking)
+static volatile uint32_t lastPacketMs = 0;
+static uint8_t* ringBuf = nullptr;
+static size_t ringSize = 0;
+static size_t ringHead = 0, ringTail = 0;
+static volatile size_t ringFill = 0;
+static SemaphoreHandle_t ringLock = NULL;
+static volatile bool audioFlushReq = false;
+
+// stats, printed when a reply ends
+static volatile uint32_t statUnderruns = 0, statMaxGapMs = 0;
+static uint32_t statBytes = 0;
+
+static size_t ringWrite(const uint8_t* d, size_t n) {
+  xSemaphoreTake(ringLock, portMAX_DELAY);
+  size_t space = ringSize - ringFill;
+  if (n > space) n = space;
+  size_t first = ringSize - ringHead;
+  if (first > n) first = n;
+  memcpy(ringBuf + ringHead, d, first);
+  memcpy(ringBuf, d + first, n - first);
+  ringHead = (ringHead + n) % ringSize;
+  ringFill += n;
+  xSemaphoreGive(ringLock);
+  return n;
+}
+
+static size_t ringRead(uint8_t* d, size_t n) {
+  xSemaphoreTake(ringLock, portMAX_DELAY);
+  if (n > ringFill) n = ringFill;
+  size_t first = ringSize - ringTail;
+  if (first > n) first = n;
+  memcpy(d, ringBuf + ringTail, first);
+  memcpy(d + first, ringBuf, n - first);
+  ringTail = (ringTail + n) % ringSize;
+  ringFill -= n;
+  xSemaphoreGive(ringLock);
+  return n;
+}
+
+static void ringClear() {
+  xSemaphoreTake(ringLock, portMAX_DELAY);
+  ringHead = ringTail = 0;
+  ringFill = 0;
+  xSemaphoreGive(ringLock);
+}
+
+// Called from the WebSocket callback with PCM from the cloud.
+void audioEnqueue(const uint8_t* data, size_t len) {
+  if (!ringBuf) return;
+  uint32_t now = millis();
+  if (lastPacketMs != 0 && now - lastPacketMs < 3000) {
+    uint32_t gap = now - lastPacketMs;
+    if (gap > statMaxGapMs) statMaxGapMs = gap;
+  }
+  lastPacketMs = now;
+  lastAudioMs = now;
+  len &= ~(size_t)1;  // whole 16-bit samples only
+  size_t off = 0;
+  uint32_t waitStart = millis();
+  while (off < len) {
+    off += ringWrite(data + off, len - off);
+    if (off < len) {                              // buffer full: wait for the speaker to drain
+      if (millis() - waitStart > 5000) break;     // speaker stuck, drop the rest
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+  }
+}
+
+// Silence the speaker right now (user interrupted, or connection lost).
+void audioFlush() {
+  ringClear();
+  audioFlushReq = true;
+  i2s_zero_dma_buffer(I2S_NUM_1);
+}
+
+void audioTask(void*) {
+  static int16_t pcm[512];
+  float hpX = 0, hpY = 0;
+  bool playing = false;
+  for (;;) {
+    if (audioFlushReq) {
+      audioFlushReq = false;
+      playing = false;
+      hpX = hpY = 0;
+      statUnderruns = 0; statMaxGapMs = 0; statBytes = 0;
+    }
+    if (!playing) {
+      size_t level = ringFill;
+      bool enough = level >= PREBUFFER_BYTES;
+      bool tail = level > 0 && (millis() - lastPacketMs > 150);  // short reply: play what we have
+      if (!(enough || tail)) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+      playing = true;
+    }
+    size_t n = ringRead((uint8_t*)pcm, sizeof(pcm));
+    if (n == 0) {
+      if (millis() - lastPacketMs > 600) {          // nothing more is coming: the reply is over
+        if (statBytes > 0) {
+          Serial.printf("[audio] reply played: %.1f s | underruns: %u | longest wait between packets: %u ms | WiFi %d dBm\n",
+                        statBytes / 48000.0f, (unsigned)statUnderruns, (unsigned)statMaxGapMs, WiFi.RSSI());
+        }
+        statBytes = 0; statUnderruns = 0; statMaxGapMs = 0;
+      } else {
+        statUnderruns++;                            // data was late: re-buffer before continuing
       }
+      playing = false;
+      continue;
+    }
+    size_t samples = n / 2;
+    for (size_t i = 0; i < samples; i++) {
+      float x = (float)pcm[i];
+#if SPEAKER_HPF
+      float hp = 0.94f * (hpY + x - hpX);           // one-pole high-pass, ~240 Hz at 24 kHz
+      hpX = x; hpY = hp; x = hp;
+#endif
+      x *= VOLUME;
+      if (x > 32767.0f) x = 32767.0f;
+      if (x < -32768.0f) x = -32768.0f;
+      pcm[i] = (int16_t)x;
     }
     size_t written = 0;
-    i2s_write(I2S_NUM_1, buf, n * 2, &written, pdMS_TO_TICKS(1000));
-    done += n;
+    i2s_write(I2S_NUM_1, pcm, n, &written, portMAX_DELAY);
+    statBytes += n;
   }
+}
+
+void startAudioTask() {
+  ringLock = xSemaphoreCreateMutex();
+  ringSize = AUDIO_RING_BYTES;
+  ringBuf = (uint8_t*)ps_malloc(ringSize);
+  if (!ringBuf) {
+    ringSize = 32 * 1024;
+    ringBuf = (uint8_t*)malloc(ringSize);
+    Serial.println("No PSRAM for the audio buffer, using 32 KB (check Tools > PSRAM = OPI PSRAM)");
+  }
+  xTaskCreatePinnedToCore(audioTask, "audio", 6144, NULL, 3, NULL, 1);
 }
 
 // 2 seconds of a clean 440 Hz sine at 24 kHz, same I2S path as the voice.
@@ -203,7 +326,7 @@ void webSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
     case WStype_DISCONNECTED:
       Serial.println("[WS] Disconnected");
       streamEnabled = false;
-      i2s_zero_dma_buffer(I2S_NUM_1);
+      audioFlush();
       break;
 
     case WStype_TEXT: {
@@ -214,7 +337,7 @@ void webSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
           streamEnabled = doc["enabled"] | false;
           Serial.printf("[WS] stream %s\n", streamEnabled ? "ON" : "OFF");
         } else if (strcmp(msgType, "flush") == 0) {
-          i2s_zero_dma_buffer(I2S_NUM_1);  // user interrupted: cut speech immediately
+          audioFlush();  // user interrupted: cut speech immediately
         } else if (strcmp(msgType, "capture_frame") == 0) {
           sendFrame();
         }
@@ -224,7 +347,7 @@ void webSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
 
     case WStype_BIN:
       // Incoming 24 kHz 16-bit mono PCM from the cloud -> speaker
-      playPcm(payload, length);
+      audioEnqueue(payload, length);
       break;
 
     default:
@@ -251,6 +374,7 @@ void setup() {
   Serial.println("Playing test tone...");
   playTestTone();
 #endif
+  startAudioTask();
 
   webSocket.beginSSL(websocket_server, websocket_port, websocket_path);
   webSocket.onEvent(webSocketEvent);
@@ -261,7 +385,9 @@ void setup() {
 void loop() {
   webSocket.loop();
 
+  // No camera frames while the robot is talking: sending a JPEG blocks the loop and causes gaps in the voice.
   if (streamEnabled && webSocket.isConnected() &&
+      (millis() - lastAudioMs > 600) &&
       (millis() - lastFrameTime >= frameIntervalMs)) {
     lastFrameTime = millis();
     sendFrame();
