@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -18,7 +19,12 @@ GROQ_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 # (Google's recommended replacement is gemini-3.8-live). Override with the env var if
 # you want to try a newer one, e.g. gemini-4-live.
 GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
-VOICE_NAME = os.environ.get("GEMINI_VOICE", "Puck")
+VOICE_NAME = os.environ.get("GEMINI_VOICE", "Enceladus")   # same voice as the old Jarvis robot
+LIVE_SEARCH = os.environ.get("LIVE_SEARCH", "1") == "1"    # let Gemini use Google Search
+# Wake word ("Hey Jarvis"). Off by default because the browser mic is already push-to-start;
+# set WAKE_REQUIRED=1 once the robot has its own microphone.
+WAKE_REQUIRED = os.environ.get("WAKE_REQUIRED", "0") == "1"
+FOLLOWUP_SECONDS = 8.0   # after an answer, follow-ups work without the wake word
 # Shared secret. Set ROBOT_TOKEN in Render env vars; leave empty to disable auth.
 ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "")
 # Half duplex = ignore the microphone while the robot is speaking.
@@ -26,10 +32,15 @@ ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "")
 HALF_DUPLEX = os.environ.get("HALF_DUPLEX", "1") == "1"
 
 SYSTEM_PROMPT = (
-    "You are a friendly little robot with a camera and a small speaker, and no screen. "
-    "You are talking out loud, so keep answers short and natural: one to three sentences "
-    "unless the user asks for more. Never use lists, markdown or emojis. "
-    "Reply in the same language the user speaks. "
+    "You are Jarvis, a witty, helpful miniature AI assistant living inside a small desk robot "
+    "with a camera. You are bilingual: you understand and speak both English and Bulgarian (български). "
+    "ALWAYS reply in English. "
+    "If the user asks you to switch language, do so and keep it until they ask again. "
+    "Speak calmly and slightly formal, like a polished butler. In English call the user sir; "
+    "The user speaks with an accent, so if a word is unclear guess the most likely word from the context; "
+    "only if you truly cannot tell, politely ask them to repeat. "
+    "Your name is Jarvis; in Bulgarian it is written Джарвис and it may sound like Charvis, Yarvis, Harvis or Travis. "
+    "Answer in at most two short sentences. Never read out URLs or sources. "
     "If a message starts with [READ ALOUD], read the text after it aloud naturally, "
     "exactly as written, and add nothing."
 )
@@ -43,7 +54,10 @@ groq_client = AsyncGroq(api_key=os.environ.get("GROQ_API_KEY"))
 # Gemini output audio: 24 kHz, 16-bit mono PCM = 48000 bytes/sec
 BYTES_PER_SEC = 24000 * 2
 AUDIO_CHUNK = 2048       # bytes, must be even
-LEAD_SECONDS = 0.3       # how far ahead of real time we let the robot buffer run
+LEAD_SECONDS = 0.5       # how far ahead of real time we let the robot buffer run
+PREBUFFER_SECONDS = 0.6  # collect this much audio before a reply starts (smooths network jitter)
+PREBUFFER_MAX_WAIT = 1.0
+CHUNK_SECONDS = AUDIO_CHUNK / BYTES_PER_SEC
 
 # ---------------------------------------------------------------- state
 robot_ws: WebSocket | None = None
@@ -58,6 +72,9 @@ audio_gen = 0                                   # bumped on flush/interrupt to d
 play_clock = 0.0                                # loop time when robot finishes playing what we sent
 
 conv_task: asyncio.Task | None = None
+awake_until = 0.0                               # follow-ups allowed without wake word until this time
+force_play = False                              # next reply must be played (used for [READ ALOUD])
+reply_complete = True                           # Gemini finished the current reply
 live_in: asyncio.Queue | None = None            # ("audio"|"text", payload) -> Gemini session
 
 HTML_PAGE = """
@@ -310,13 +327,84 @@ def spawn(coro) -> asyncio.Task:
     return task
 
 
+# ---------------------------------------------------------------- wake word ("Hey Jarvis")
+# Ported from the old Jarvis robot: tolerant of accents, Cyrillic and mis-hearings.
+_CYR = ["a", "b", "v", "g", "d", "e", "j", "z", "i", "y", "k", "l", "m", "n", "o", "p",
+        "r", "s", "t", "u", "f", "h", "ts", "ch", "sh", "sht", "a", "i", "", "e", "yu", "ya"]
+
+
+def sound_skeleton(text: str) -> str:
+    out = []
+    for ch in text.lower():
+        if "a" <= ch <= "z":
+            out.append(ch)
+        elif "\u0430" <= ch <= "\u044f":
+            out.append(_CYR[ord(ch) - 0x430])
+        elif ch in "\u0456\u0457":
+            out.append("i")
+        elif ch == "\u0454":
+            out.append("e")
+        else:
+            out.append(" ")
+    return "".join(out).replace("dzh", "j").replace("dj", "j").replace("zh", "j")
+
+
+def levenshtein(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def sounds_like_jarvis(w: str) -> bool:
+    n = len(w)
+    if n < 4 or n > 9:
+        return False
+    if w in ("travis", "gervais", "jarbis", "arvis"):
+        return True
+    d = levenshtein(w, "jarvis")
+    return d <= 1 or (d <= 2 and n >= 6)
+
+
+def heard_wake_word(text: str) -> bool:
+    """True if something that sounds like 'Jarvis' is near the start or the very end."""
+    tokens = sound_skeleton(text.replace("<noise>", " ")).split()[:20]
+    n = len(tokens)
+    for k, t in enumerate(tokens):
+        if not (k < 4 or k >= n - 2):
+            continue
+        if sounds_like_jarvis(t):
+            return True
+        if k + 1 < n and sounds_like_jarvis(t + tokens[k + 1]):  # "jar vis"
+            return True
+    return False
+
+
+def decide_play(heard: str) -> bool:
+    """Should the reply to this turn be played on the robot speaker?"""
+    global force_play
+    if force_play:
+        force_play = False
+        return True
+    if not WAKE_REQUIRED:
+        return True
+    if time.monotonic() < awake_until:
+        return True
+    return heard_wake_word(heard)
+
+
 # ---------------------------------------------------------------- audio out (paced to the robot speaker)
 def enqueue_audio(chunk: bytes):
+    global reply_complete
+    reply_complete = False
     audio_queue.put_nowait((audio_gen, chunk))
 
 
 async def audio_player():
-    """Send PCM chunks to the robot at real-time speed (plus a small lead)."""
+    """Send PCM chunks to the robot at real-time speed, with a small jitter buffer."""
     global play_clock
     loop = asyncio.get_running_loop()
     while True:
@@ -324,7 +412,16 @@ async def audio_player():
         if gen != audio_gen:
             continue
         now = loop.time()
-        if play_clock < now:
+        if play_clock <= now:
+            # Starting a reply (or recovering from an underrun): let a little audio pile up
+            # first, so network hiccups don't turn into gaps in the speech.
+            deadline = now + PREBUFFER_MAX_WAIT
+            while ((audio_queue.qsize() + 1) * CHUNK_SECONDS < PREBUFFER_SECONDS
+                   and not reply_complete and gen == audio_gen and loop.time() < deadline):
+                await asyncio.sleep(0.02)
+            if gen != audio_gen:
+                continue
+            now = loop.time()
             play_clock = now
         wait = play_clock - now - LEAD_SECONDS
         if wait > 0:
@@ -360,7 +457,7 @@ async def flush_audio():
 
 
 # ---------------------------------------------------------------- Gemini Live
-def build_live_config() -> types.LiveConnectConfig:
+def build_live_config(search: bool = True) -> types.LiveConnectConfig:
     return types.LiveConnectConfig(
         response_modalities=["AUDIO"],
         speech_config=types.SpeechConfig(
@@ -374,6 +471,7 @@ def build_live_config() -> types.LiveConnectConfig:
         context_window_compression=types.ContextWindowCompressionConfig(
             sliding_window=types.SlidingWindow()
         ),
+        tools=[types.Tool(google_search=types.GoogleSearch())] if (search and LIVE_SEARCH) else None,
     )
 
 
@@ -388,8 +486,14 @@ async def send_text(session, text: str):
 
 
 async def pump_responses(session, one_shot: bool):
-    """Read Gemini's replies; push audio to the paced queue, transcripts to the web page."""
+    """Read Gemini's replies; push audio to the paced queue, transcripts to the web page.
+    In conversation mode a reply is only played if Jarvis was addressed (see decide_play)."""
+    global awake_until, reply_complete
     carry = bytearray()
+    turn_in = ""
+    pending_out = ""
+    decided = one_shot
+    play = True
     while True:
         got_message = False
         async for response in session.receive():
@@ -400,31 +504,56 @@ async def pump_responses(session, one_shot: bool):
 
             if sc.interrupted:  # user barged in
                 carry.clear()
+                decided = one_shot
                 await flush_audio()
+
+            if not one_shot and sc.input_transcription and sc.input_transcription.text:
+                turn_in += sc.input_transcription.text
+                await broadcast_json({"type": "transcript", "role": "user", "text": sc.input_transcription.text})
 
             if sc.model_turn:
                 for part in sc.model_turn.parts or []:
                     data = part.inline_data.data if part.inline_data else None
-                    if data:
-                        carry.extend(data)
-                        while len(carry) >= AUDIO_CHUNK:
-                            enqueue_audio(bytes(carry[:AUDIO_CHUNK]))
-                            del carry[:AUDIO_CHUNK]
+                    if not data:
+                        continue
+                    if not decided:  # first audio of a reply: was Jarvis addressed?
+                        decided = True
+                        play = decide_play(turn_in)
+                        print(f"You: {turn_in!r} -> {'reply' if play else 'ignored (no wake word)'}")
+                        if play and pending_out:
+                            await broadcast_json({"type": "transcript", "role": "model", "text": pending_out})
+                            pending_out = ""
+                        if not play:
+                            await broadcast_json({"type": "notice", "text": f'Ignored (say "Hey Jarvis" first). Heard: {turn_in}'})
+                    if not play:
+                        continue
+                    carry.extend(data)
+                    while len(carry) >= AUDIO_CHUNK:
+                        enqueue_audio(bytes(carry[:AUDIO_CHUNK]))
+                        del carry[:AUDIO_CHUNK]
 
-            if not one_shot:
-                if sc.input_transcription and sc.input_transcription.text:
-                    await broadcast_json({"type": "transcript", "role": "user", "text": sc.input_transcription.text})
-                if sc.output_transcription and sc.output_transcription.text:
+            if not one_shot and sc.output_transcription and sc.output_transcription.text:
+                if not decided:
+                    pending_out += sc.output_transcription.text
+                elif play:
                     await broadcast_json({"type": "transcript", "role": "model", "text": sc.output_transcription.text})
 
             if sc.turn_complete:
-                tail = len(carry) - (len(carry) % 2)
-                if tail:
-                    enqueue_audio(bytes(carry[:tail]))
+                if play:
+                    tail = len(carry) - (len(carry) % 2)
+                    if tail:
+                        enqueue_audio(bytes(carry[:tail]))
                 carry.clear()
+                reply_complete = True
                 if one_shot:
                     return
+                if decided and play:
+                    awake_until = time.monotonic() + FOLLOWUP_SECONDS
                 await broadcast_json({"type": "turn_end"})
+                turn_in = ""
+                pending_out = ""
+                decided = False
+                play = True
 
         if not got_message:
             raise RuntimeError("Gemini Live session closed")
@@ -491,7 +620,7 @@ def handle_mic(chunk: bytes):
 async def speak_once(text: str):
     """One-shot speech when no conversation is running."""
     try:
-        async with gemini_client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=build_live_config()) as session:
+        async with gemini_client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=build_live_config(search=False)) as session:
             await send_text(session, f"[READ ALOUD] {text}")
             await pump_responses(session, one_shot=True)
     except Exception as e:
@@ -519,6 +648,7 @@ async def describe_image(jpeg_bytes: bytes) -> str:
 
 
 async def handle_capture():
+    global force_play
     if capture_lock.locked():
         return
     async with capture_lock:
@@ -535,6 +665,7 @@ async def handle_capture():
                 return
             await broadcast_json({"type": "vision_text", "text": text})
             if live_in is not None:  # conversation running: speak through the same session
+                force_play = True  # a described image is always spoken, no wake word needed
                 try:
                     live_in.put_nowait(("text", f"[READ ALOUD] {text}"))
                 except asyncio.QueueFull:
