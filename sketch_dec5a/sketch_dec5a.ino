@@ -25,7 +25,7 @@ const char* websocket_path = "/ws/robot?token=31ecb3754d41ae11a25aaefd3a355e87";
 
 // --- SPEAKER (settings from the working Jarvis robot, same speaker) ---
 // The voice from Gemini is full-scale; a small speaker at full volume distorts and sounds garbled.
-const float VOLUME = 0.35f;   // 35 %, same as SPEAKER_VOLUME 35 on the old robot
+const float VOLUME = 0.90f;   // 35 %, same as SPEAKER_VOLUME 35 on the old robot
 #define SPEAKER_HPF 1         // 1 = cut deep bass below ~240 Hz (less rattle on small speakers)
 
 WebSocketsClient webSocket;
@@ -89,10 +89,12 @@ void setupCamera() {
   config.pin_sccb_scl = SIOC_GPIO_NUM;
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
-  config.xclk_freq_hz = 20000000;  // 20 MHz is the standard for OV3660
+  // IMPORTANT: keep 21 MHz. With 20 MHz the voice was garbled (the camera clock interfered
+  // with the audio on this board); 21 MHz is clean. If you ever change it, re-test the sound.
+  config.xclk_freq_hz = 21000000;
   config.pixel_format = PIXFORMAT_JPEG;
   config.frame_size = FRAMESIZE_QVGA;
-  config.jpeg_quality = 14;
+  config.jpeg_quality = 8;
   config.fb_count = 2;
   config.fb_location = CAMERA_FB_IN_PSRAM;
   config.grab_mode = CAMERA_GRAB_LATEST;  // always return the newest frame

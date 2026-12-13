@@ -21,9 +21,11 @@ GROQ_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 VOICE_NAME = os.environ.get("GEMINI_VOICE", "Enceladus")   # same voice as the old Jarvis robot
 LIVE_SEARCH = os.environ.get("LIVE_SEARCH", "1") == "1"    # let Gemini use Google Search
-# Wake word ("Hey Jarvis"). Off by default because the browser mic is already push-to-start;
-# set WAKE_REQUIRED=1 once the robot has its own microphone.
-WAKE_REQUIRED = os.environ.get("WAKE_REQUIRED", "0") == "1"
+# Wake word ("Hey Jarvis"). Applies to the robot's own microphone, so it only answers when
+# addressed. The browser microphone never needs it (you start that conversation yourself).
+WAKE_REQUIRED = os.environ.get("WAKE_REQUIRED", "1") == "1"
+# Keep a Gemini session open whenever the robot is online, so it can answer without any browser.
+AUTO_CONVERSATION = os.environ.get("AUTO_CONVERSATION", "1") == "1"
 FOLLOWUP_SECONDS = 8.0   # after an answer, follow-ups work without the wake word
 # Shared secret. Set ROBOT_TOKEN in Render env vars; leave empty to disable auth.
 ROBOT_TOKEN = os.environ.get("ROBOT_TOKEN", "")
@@ -75,6 +77,8 @@ play_clock = 0.0                                # loop time when robot finishes 
 conv_task: asyncio.Task | None = None
 awake_until = 0.0                               # follow-ups allowed without wake word until this time
 force_play = False                              # next reply must be played (used for [READ ALOUD])
+last_mic_source = "web"                       # who sent the latest microphone audio: "web" or "robot"
+last_conv_start = 0.0
 reply_complete = True                           # Gemini finished the current reply
 live_in: asyncio.Queue | None = None            # ("audio"|"text", payload) -> Gemini session
 
@@ -141,14 +145,20 @@ HTML_PAGE = """
     let connected = false;
     let convActive = false;
     let wantConv = false;
+    let serverAuto = false;
     let micStream = null, audioCtx = null, micNode = null;
 
     // ---- UI state
     function updateButtons() {
       captureBtn.disabled = !(connected && robotOnline && hasFrame && !busy);
       convBtn.disabled = !connected;
-      convBtn.className = (convActive || wantConv) ? 'live' : '';
-      convBtn.textContent = convActive ? 'Stop conversation' : (wantConv ? 'Starting...' : 'Start conversation');
+      if (serverAuto) {
+        convBtn.className = micStream ? 'live' : '';
+        convBtn.textContent = micStream ? 'Stop talking from this device' : 'Talk from this device';
+      } else {
+        convBtn.className = (convActive || wantConv) ? 'live' : '';
+        convBtn.textContent = convActive ? 'Stop conversation' : (wantConv ? 'Starting...' : 'Start conversation');
+      }
     }
 
     // ---- transcript bubbles
@@ -222,6 +232,14 @@ HTML_PAGE = """
     }
 
     async function toggleConversation() {
+      if (serverAuto) {   // the robot keeps its own session; this button only switches THIS device's mic
+        if (micStream) { stopMic(); }
+        else {
+          try { await startMic(); } catch (e) { resultEl.textContent = 'Microphone unavailable: ' + e.message; }
+        }
+        updateButtons();
+        return;
+      }
       if (convActive || wantConv) {
         wantConv = false;
         stopMic();
@@ -275,10 +293,13 @@ HTML_PAGE = """
         updateButtons();
       } else if (data.type === 'conversation_state') {
         convActive = data.active;
+        serverAuto = !!data.auto;
         if (data.active) {
           wantConv = false;
-          resultEl.textContent = 'Listening... just talk. The robot answers on its speaker.';
-        } else {
+          resultEl.textContent = serverAuto
+            ? 'The robot is listening on its own microphone (say "Hey Jarvis"). You can also talk from this device.'
+            : 'Listening... just talk. The robot answers on its speaker.';
+        } else if (!serverAuto) {
           wantConv = false;
           stopMic();
         }
@@ -390,7 +411,7 @@ def decide_play(heard: str) -> bool:
     if force_play:
         force_play = False
         return True
-    if not WAKE_REQUIRED:
+    if last_mic_source != "robot" or not WAKE_REQUIRED:
         return True
     if time.monotonic() < awake_until:
         return True
@@ -579,6 +600,8 @@ async def live_sender(session, q: asyncio.Queue):
             await session.send_realtime_input(
                 audio=types.Blob(data=payload, mime_type="audio/pcm;rate=16000")
             )
+        elif kind == "end":
+            await session.send_realtime_input(audio_stream_end=True)
         else:
             await send_text(session, payload)
 
@@ -586,7 +609,7 @@ async def live_sender(session, q: asyncio.Queue):
 async def conversation_main():
     global live_in
     live_in = asyncio.Queue(maxsize=200)
-    await broadcast_json({"type": "conversation_state", "active": True})
+    await broadcast_json({"type": "conversation_state", "active": True, "auto": AUTO_CONVERSATION})
     try:
         async with gemini_client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=build_live_config()) as session:
             sender = asyncio.create_task(live_sender(session, live_in))
@@ -604,14 +627,25 @@ async def conversation_main():
     finally:
         live_in = None
         await flush_audio()
-        await broadcast_json({"type": "conversation_state", "active": False})
+        await broadcast_json({"type": "conversation_state", "active": False, "auto": AUTO_CONVERSATION})
 
 
 def start_conversation():
-    global conv_task
+    global conv_task, last_conv_start
     if conv_task and not conv_task.done():
         return
+    last_conv_start = time.monotonic()
     conv_task = asyncio.create_task(conversation_main())
+
+
+async def conversation_supervisor():
+    """Keep a Gemini session open while the robot is online (it listens on its own microphone)."""
+    while True:
+        await asyncio.sleep(2)
+        running = conv_task is not None and not conv_task.done()
+        if (AUTO_CONVERSATION and robot_ws is not None and not running
+                and time.monotonic() - last_conv_start > 10):
+            start_conversation()
 
 
 def stop_conversation():
@@ -619,13 +653,25 @@ def stop_conversation():
         conv_task.cancel()
 
 
-def handle_mic(chunk: bytes):
+def handle_mic(chunk: bytes, source: str = "web"):
+    global last_mic_source
     if live_in is None or not chunk:
         return
     if HALF_DUPLEX and asyncio.get_running_loop().time() < play_clock + 0.5:
         return  # robot is speaking, don't let the mic hear it
+    last_mic_source = source
     try:
         live_in.put_nowait(("audio", chunk))
+    except asyncio.QueueFull:
+        pass
+
+
+def mic_end():
+    """The robot's voice detector decided the sentence is over."""
+    if live_in is None:
+        return
+    try:
+        live_in.put_nowait(("end", b""))
     except asyncio.QueueFull:
         pass
 
@@ -693,8 +739,10 @@ async def handle_capture():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     player = asyncio.create_task(audio_player())
+    supervisor = asyncio.create_task(conversation_supervisor())
     yield
     player.cancel()
+    supervisor.cancel()
     stop_conversation()
 
 
@@ -718,6 +766,7 @@ async def web_endpoint(ws: WebSocket):
         await ws.send_text(json.dumps({
             "type": "conversation_state",
             "active": bool(conv_task and not conv_task.done()),
+            "auto": AUTO_CONVERSATION,
         }))
     except Exception:
         web_clients.discard(ws)
@@ -750,7 +799,7 @@ async def web_endpoint(ws: WebSocket):
             elif kind == "conversation":
                 if data.get("action") == "start":
                     start_conversation()
-                elif data.get("action") == "stop":
+                elif data.get("action") == "stop" and not AUTO_CONVERSATION:
                     stop_conversation()
     except WebSocketDisconnect:
         pass
@@ -759,7 +808,8 @@ async def web_endpoint(ws: WebSocket):
     finally:
         web_clients.discard(ws)
         if len(web_clients) == 0:
-            stop_conversation()  # nobody is listening any more
+            if not (AUTO_CONVERSATION and robot_ws is not None):
+                stop_conversation()  # nobody is listening any more
             if robot_ws:
                 try:
                     await robot_ws.send_text(json.dumps({"type": "stream", "enabled": False}))
@@ -776,6 +826,8 @@ async def robot_endpoint(ws: WebSocket):
     await ws.accept()
     robot_ws = ws
     await broadcast_json({"type": "robot_status", "online": True})
+    if AUTO_CONVERSATION:
+        start_conversation()
     if len(web_clients) > 0:
         try:
             await ws.send_text(json.dumps({"type": "stream", "enabled": True}))
@@ -789,12 +841,24 @@ async def robot_endpoint(ws: WebSocket):
                 break
             data = msg.get("bytes")
             if data:
+                if data[0] == 0xA1:  # microphone audio from the robot (JPEG frames start with 0xFF)
+                    handle_mic(data[1:], "robot")
+                    continue
                 latest_frame = data
                 for client in list(web_clients):
                     try:
                         await client.send_bytes(data)
                     except Exception:
                         web_clients.discard(client)
+                continue
+            raw = msg.get("text")
+            if raw:
+                try:
+                    m = json.loads(raw)
+                except json.JSONDecodeError:
+                    m = {}
+                if m.get("type") == "mic_end":
+                    mic_end()
     except Exception as e:
         print(f"Robot socket error: {e}")
     finally:
@@ -803,4 +867,6 @@ async def robot_endpoint(ws: WebSocket):
         if robot_ws is ws:
             robot_ws = None
             latest_frame = None
+            if AUTO_CONVERSATION and not web_clients:
+                stop_conversation()
             await broadcast_json({"type": "robot_status", "online": False})
