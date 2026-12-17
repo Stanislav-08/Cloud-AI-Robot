@@ -23,7 +23,7 @@ VOICE_NAME = os.environ.get("GEMINI_VOICE", "Enceladus")   # same voice as the o
 LIVE_SEARCH = os.environ.get("LIVE_SEARCH", "1") == "1"    # let Gemini use Google Search
 # Wake word ("Hey Jarvis"). Applies to the robot's own microphone, so it only answers when
 # addressed. The browser microphone never needs it (you start that conversation yourself).
-WAKE_REQUIRED = os.environ.get("WAKE_REQUIRED", "1") == "1"
+WAKE_REQUIRED = os.environ.get("WAKE_REQUIRED", "0") == "0"
 # Keep a Gemini session open whenever the robot is online, so it can answer without any browser.
 AUTO_CONVERSATION = os.environ.get("AUTO_CONVERSATION", "1") == "1"
 FOLLOWUP_SECONDS = 8.0   # after an answer, follow-ups work without the wake word
